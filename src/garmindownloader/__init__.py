@@ -11,8 +11,6 @@ from garmindownloader.cli import (
 )
 from garmindownloader.constants import (
     DATATYPE_TO_FUNCTION,
-    GARMIN_TOKEN_DIR,
-    GARMIN_TOKEN_ENV,
 )
 from garmindownloader.downloader import (
     create_api_session,
@@ -25,10 +23,8 @@ from garmindownloader.downloader import (
 from garmindownloader.exceptions import GarmindownloaderError
 
 __all__ = [
-    "DATATYPE_TO_FUNCTION",
     # Constants
-    "GARMIN_TOKEN_DIR",
-    "GARMIN_TOKEN_ENV",
+    "DATATYPE_TO_FUNCTION",
     # Exceptions
     "GarmindownloaderError",
     # Core downloader functions
@@ -45,7 +41,7 @@ __all__ = [
 ]
 
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 __author__ = "Dominik Rappaport"
 __email__ = "dominik@rappaport.at"
 __license__ = "MIT"
