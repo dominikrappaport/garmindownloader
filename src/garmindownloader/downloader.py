@@ -8,41 +8,68 @@ saved in one CSV file per month.
 import calendar
 import csv
 import datetime
-import os
 import sys
 
-import garminconnect
-from garth.exc import GarthHTTPError
-
-from garmindownloader.constants import (
-    DATATYPE_TO_FUNCTION,
-    GARMIN_TOKEN_DIR,
-    GARMIN_TOKEN_ENV,
+import requests
+from garmin_personal_api import (
+    GarminPersonalApiClient,
+    GarminPersonalApiError,
+    PersonalApiAuthenticator,
+    resolve_api_key,
 )
+
+from garmindownloader.constants import DATATYPE_TO_FUNCTION
 from garmindownloader.exceptions import GarmindownloaderError
 
 
 def create_api_session():
     """
-    Create a Garmin Connect API session.
+    Create a Garmin Connect Personal API session.
 
-    Attempts to create and authenticate a Garmin Connect API session using
-    stored authentication tokens. The token location is determined by the
-    GARMINTOKENS environment variable, or defaults to ~/.garth if not set.
+    Exchanges the user's Personal API key for a short-lived access token. The
+    key is read from the GARMIN_PERSONAL_API_KEY environment variable, or from
+    ~/.config/garmin/connect-personal-api-key if the variable is not set.
 
-    :return: Authenticated Garmin Connect API object
+    :return: Authenticated Garmin Connect Personal API client
     :raises GarmindownloaderError: If authentication fails or HTTP errors occur
     """
-    token_store = os.getenv(GARMIN_TOKEN_ENV) or GARMIN_TOKEN_DIR
-
     try:
-        garmin = garminconnect.Garmin()
-        garmin.login(token_store)
+        with PersonalApiAuthenticator() as authenticator:
+            token = authenticator.obtain_token(resolve_api_key())
 
-        return garmin
-    except (GarthHTTPError, AssertionError) as exc:
+        return GarminPersonalApiClient(token.access_token)
+    except GarminPersonalApiError as exc:
+        msg = (
+            f"Error: {exc}\n"
+            "If your API key is missing or has expired, run garminauthenticate."
+        )
+        raise (GarmindownloaderError(msg)) from exc
+    except (requests.RequestException, OSError) as exc:
         msg = f"Error: {exc}"
         raise (GarmindownloaderError(msg)) from exc
+
+
+def find_column(descriptors, name, key, default):
+    """
+    Find the position of a column in Garmin's array-based time series.
+
+    Garmin describes the layout of each row in a separate descriptor list, and
+    the number of columns can vary.
+
+    :param descriptors: List of descriptor dictionaries, may be None
+    :param name: Prefix of the descriptor fields ("" or "bodyBatteryValueDescriptor")
+    :param key: Name of the column to look for
+    :param default: Position to use if the column is not described
+    :return: Index of the column within each row
+    """
+    index_field = f"{name}Index" if name else "index"
+    key_field = f"{name}Key" if name else "key"
+
+    for descriptor in descriptors or []:
+        if descriptor.get(key_field) == key:
+            return descriptor[index_field]
+
+    return default
 
 
 def fetch_bb_data(api, year, month):
@@ -52,7 +79,7 @@ def fetch_bb_data(api, year, month):
     Downloads Body Battery data for all days in the specified month, calculating
     daily statistics including charged/drained values and min/max readings.
 
-    :param api: Authenticated Garmin Connect API object
+    :param api: Authenticated Garmin Connect Personal API client
     :param year: The year to fetch data for
     :param month: The month to fetch data for (1-12)
     :return: Tuple containing list of Body Battery data dictionaries and output filename
@@ -68,12 +95,16 @@ def fetch_bb_data(api, year, month):
     results = []
     date_list = get_days_of_month(month, year)
 
-    return_data = api.get_body_battery(
-        date_list[0].isoformat(), date_list[-1].isoformat()
-    )
+    return_data = api.get_daily_body_battery(date_list[0], date_list[-1])
 
-    for day in return_data:
-        readings = [v for _, v in day["bodyBatteryValuesArray"]]
+    for day in return_data or []:
+        level = find_column(
+            day.get("bodyBatteryValueDescriptorDTOList"),
+            "bodyBatteryValueDescriptor",
+            "bodyBatteryLevel",
+            1,
+        )
+        readings = [row[level] for row in day.get("bodyBatteryValuesArray") or []]
 
         try:
             bbmax = max(readings)
@@ -87,8 +118,8 @@ def fetch_bb_data(api, year, month):
 
         results.append({
             "date": day["date"],
-            "charged": day["charged"],
-            "drained": day["drained"],
+            "charged": day.get("charged"),
+            "drained": day.get("drained"),
             "max": bbmax,
             "min": bbmin,
         })
@@ -103,7 +134,7 @@ def fetch_hr_data(api, year, month):
     Downloads all heart rate measurements for each day in the specified month,
     including timestamp and heart rate value for each reading.
 
-    :param api: Authenticated Garmin Connect API object
+    :param api: Authenticated Garmin Connect Personal API client
     :param year: The year to fetch data for
     :param month: The month to fetch data for (1-12)
     :return: Tuple containing list of heart rate data dictionaries and output filename
@@ -117,14 +148,16 @@ def fetch_hr_data(api, year, month):
     date_list = get_days_of_month(month, year)
 
     for current_day in date_list:
-        return_data = api.get_heart_rates(str(current_day))
+        return_data = api.get_daily_heart_rate(current_day) or {}
+        descriptors = return_data.get("heartRateValueDescriptors")
+        timestamp = find_column(descriptors, "", "timestamp", 0)
+        heart_rate = find_column(descriptors, "", "heartrate", 1)
 
-        if return_data["heartRateValues"]:
-            for timestamp, heart_rate in return_data["heartRateValues"]:
-                results.append({
-                    "timestamp": datetime.datetime.fromtimestamp(timestamp // 1000),
-                    "heartrate": heart_rate,
-                })
+        for row in return_data.get("heartRateValues") or []:
+            results.append({
+                "timestamp": datetime.datetime.fromtimestamp(row[timestamp] // 1000),
+                "heartrate": row[heart_rate],
+            })
 
     return results, filename
 

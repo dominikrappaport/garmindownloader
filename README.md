@@ -44,15 +44,28 @@ These steps assume you are using [uv](https://github.com/astral-sh/uv) as your p
 
 ### Authentication
 
-First of all you need to create an authentication token for Garmin Connect. That can be done by running the
-authenticate script.
+The script reads your data through the official
+[Garmin Connect Personal API](https://developer.garmin.com/gc-developer-program/personal/personal-api). You need an API
+key, which you create in your
+[Garmin Connect settings](https://connect.garmin.com/app/settings/personalApiToken). Garmin displays the key only once,
+so copy it right away. Then store it by running the authenticate script.
 
 ```bash
 garminauthenticate
 ```
 
-You need to enter your Garmin Connect credentials and the script will generate a token and save it in the
-`~/.garth` directory.
+The script asks for the API key, verifies it with Garmin and saves it to `~/.config/garmin/connect-personal-api-key`.
+Alternatively, provide the key in the environment variable `GARMIN_PERSONAL_API_KEY`, which takes precedence over the
+file.
+
+API keys expire after 30, 90, 180 or 365 days, depending on what you selected. Once a key has expired, create a new one
+and run `garminauthenticate` again.
+
+#### Upgrading from version 0.1
+
+Earlier versions logged in with your Garmin Connect password through the now deprecated Garth library. The tokens in
+`~/.garth` and the environment variable `GARMINTOKENS` are no longer used, so you can delete them. The CSV files keep
+their names and format. Python 3.12 or later is now required.
 
 Once that is done the script can be run as follows. You specify a year and a month or a range of months and
 if you want Body Battery data or heart rate data (or both).

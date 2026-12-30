@@ -10,15 +10,16 @@ from io import StringIO
 from unittest.mock import Mock, mock_open, patch
 
 import pytest
+import requests
+from garmin_personal_api import GarminPersonalApiError
 
+from garmindownloader import authenticate
 from garmindownloader.cli import (
     main,
     parse_command_line_args,
     parse_months,
 )
 from garmindownloader.downloader import (
-    GARMIN_TOKEN_DIR,
-    GARMIN_TOKEN_ENV,
     GarmindownloaderError,
     create_api_session,
     fetch_bb_data,
@@ -29,40 +30,75 @@ from garmindownloader.downloader import (
 )
 
 
+class TestAuthenticate:
+    """Tests for the garminauthenticate script."""
+
+    @pytest.fixture
+    def key_file(self, tmp_path, monkeypatch):
+        """Redirect the key file to a temporary directory."""
+        path = tmp_path / "garmin" / "key"
+        monkeypatch.setattr(authenticate, "DEFAULT_API_KEY_FILE", path)
+        return path
+
+    @patch("garmindownloader.authenticate.PersonalApiAuthenticator")
+    @patch("garmindownloader.authenticate.getpass", new=lambda _prompt: " new-key\n")
+    def test_saves_verified_key(self, mock_authenticator, key_file):
+        """Test that an accepted key is saved and readable by the user only."""
+        authenticate.main()
+
+        authenticator = mock_authenticator.return_value.__enter__.return_value
+        authenticator.obtain_token.assert_called_once_with(
+            "new-key", force_refresh=True
+        )
+        assert key_file.read_text() == "new-key"
+        if os.name == "posix":
+            assert key_file.stat().st_mode & 0o777 == 0o600
+
+    @patch("garmindownloader.authenticate.PersonalApiAuthenticator")
+    @patch("garmindownloader.authenticate.getpass", new=lambda _prompt: "bad-key")
+    def test_rejected_key_keeps_existing_key(self, mock_authenticator, key_file):
+        """Test that a rejected key does not overwrite the stored one."""
+        key_file.parent.mkdir()
+        key_file.write_text("old-key")
+        authenticator = mock_authenticator.return_value.__enter__.return_value
+        authenticator.obtain_token.side_effect = GarminPersonalApiError("HTTP 401")
+        mock_authenticator.return_value.__exit__.return_value = False
+
+        with pytest.raises(SystemExit, match="HTTP 401"):
+            authenticate.main()
+
+        assert key_file.read_text() == "old-key"
+
+
 class TestCreateApiSession:
     """Tests for create_api_session function."""
 
-    @patch.dict(os.environ, {}, clear=True)
-    @patch("garmindownloader.downloader.garminconnect.Garmin")
-    def test_create_api_session_default_token_dir(self, mock_garmin_class):
-        """Test API session creation with default token directory."""
-        mock_garmin_instance = Mock()
-        mock_garmin_class.return_value = mock_garmin_instance
+    @patch.dict(os.environ, {"GARMIN_PERSONAL_API_KEY": "my-key"})
+    @patch("garmindownloader.downloader.GarminPersonalApiClient")
+    @patch("garmindownloader.downloader.PersonalApiAuthenticator")
+    def test_create_api_session_uses_api_key(self, mock_authenticator, mock_client):
+        """Test that the API key is exchanged for the client's access token."""
+        authenticator = mock_authenticator.return_value.__enter__.return_value
+        authenticator.obtain_token.return_value.access_token = "token"
 
         result = create_api_session()
 
-        mock_garmin_class.assert_called_once()
-        mock_garmin_instance.login.assert_called_once_with(GARMIN_TOKEN_DIR)
-        assert result == mock_garmin_instance
+        authenticator.obtain_token.assert_called_once_with("my-key")
+        mock_client.assert_called_once_with("token")
+        assert result == mock_client.return_value
 
-    @patch.dict(os.environ, {GARMIN_TOKEN_ENV: "/custom/path"})
-    @patch("garmindownloader.downloader.garminconnect.Garmin")
-    def test_create_api_session_custom_token_dir(self, mock_garmin_class):
-        """Test API session creation with custom token directory from environment."""
-        mock_garmin_instance = Mock()
-        mock_garmin_class.return_value = mock_garmin_instance
-
-        result = create_api_session()
-
-        mock_garmin_instance.login.assert_called_once_with("/custom/path")
-        assert result == mock_garmin_instance
-
-    @patch("garmindownloader.downloader.garminconnect.Garmin")
-    def test_create_api_session_assertion_error(self, mock_garmin_class):
-        """Test API session creation handles AssertionError."""
-        mock_garmin_instance = Mock()
-        mock_garmin_class.return_value = mock_garmin_instance
-        mock_garmin_instance.login.side_effect = AssertionError("Auth failed")
+    @pytest.mark.parametrize(
+        "error",
+        [
+            GarminPersonalApiError("Auth failed"),
+            requests.ConnectionError("Auth failed"),
+            OSError("Auth failed"),
+        ],
+    )
+    @patch("garmindownloader.downloader.resolve_api_key")
+    def test_create_api_session_errors(self, mock_resolve, error):
+        """Test API session creation wraps the possible errors."""
+        mock_resolve.side_effect = error
 
         with pytest.raises(GarmindownloaderError, match="Error: Auth failed"):
             create_api_session()
@@ -173,7 +209,7 @@ class TestFetchBbData:
     def test_fetch_bb_data_normal_case(self):
         """Test fetching Body Battery data with normal values."""
         mock_api = Mock()
-        mock_api.get_body_battery.return_value = [
+        mock_api.get_daily_body_battery.return_value = [
             {
                 "date": "2024-05-01",
                 "charged": 50,
@@ -210,7 +246,7 @@ class TestFetchBbData:
     def test_fetch_bb_data_empty_values(self):
         """Test fetching Body Battery data with empty values array."""
         mock_api = Mock()
-        mock_api.get_body_battery.return_value = [
+        mock_api.get_daily_body_battery.return_value = [
             {
                 "date": "2024-05-01",
                 "charged": 0,
@@ -226,10 +262,58 @@ class TestFetchBbData:
         assert results[0]["max"] is None
         assert results[0]["min"] is None
 
+    def test_fetch_bb_data_uses_column_descriptors(self):
+        """Test that the level is found when rows have additional columns."""
+        mock_api = Mock()
+        mock_api.get_daily_body_battery.return_value = [
+            {
+                "date": "2024-05-01",
+                "charged": 50,
+                "drained": 40,
+                "bodyBatteryValueDescriptorDTOList": [
+                    {
+                        "bodyBatteryValueDescriptorIndex": 0,
+                        "bodyBatteryValueDescriptorKey": "timestamp",
+                    },
+                    {
+                        "bodyBatteryValueDescriptorIndex": 1,
+                        "bodyBatteryValueDescriptorKey": "bodyBatteryStatus",
+                    },
+                    {
+                        "bodyBatteryValueDescriptorIndex": 2,
+                        "bodyBatteryValueDescriptorKey": "bodyBatteryLevel",
+                    },
+                ],
+                "bodyBatteryValuesArray": [[1, "MEASURED", 30], [2, "MEASURED", 70]],
+            }
+        ]
+
+        results, _ = fetch_bb_data(mock_api, 2024, 5)
+
+        assert results[0]["max"] == 70
+        assert results[0]["min"] == 30
+
+    def test_fetch_bb_data_missing_fields(self):
+        """Test a day for which Garmin omits the optional fields."""
+        mock_api = Mock()
+        mock_api.get_daily_body_battery.return_value = [{"date": "2024-05-01"}]
+
+        results, _ = fetch_bb_data(mock_api, 2024, 5)
+
+        assert results == [
+            {
+                "date": "2024-05-01",
+                "charged": None,
+                "drained": None,
+                "max": None,
+                "min": None,
+            }
+        ]
+
     def test_fetch_bb_data_single_digit_month(self):
         """Test filename format for single digit month."""
         mock_api = Mock()
-        mock_api.get_body_battery.return_value = []
+        mock_api.get_daily_body_battery.return_value = []
 
         results, filename = fetch_bb_data(mock_api, 2024, 3)
 
@@ -238,7 +322,7 @@ class TestFetchBbData:
     def test_fetch_bb_data_double_digit_month(self):
         """Test filename format for double digit month."""
         mock_api = Mock()
-        mock_api.get_body_battery.return_value = []
+        mock_api.get_daily_body_battery.return_value = []
 
         results, filename = fetch_bb_data(mock_api, 2024, 11)
 
@@ -257,7 +341,7 @@ class TestFetchHrData:
         ]
 
         mock_api = Mock()
-        mock_api.get_heart_rates.side_effect = [
+        mock_api.get_daily_heart_rate.side_effect = [
             {"heartRateValues": [(1714550400000, 60), (1714554000000, 65)]},
             {"heartRateValues": [(1714636800000, 70)]},
         ]
@@ -270,13 +354,26 @@ class TestFetchHrData:
         assert results[1]["heartrate"] == 65
         assert results[2]["heartrate"] == 70
 
+    @pytest.mark.parametrize("response", [None, {}])
+    @patch("garmindownloader.downloader.get_days_of_month")
+    def test_fetch_hr_data_empty_response(self, mock_get_days, response):
+        """Test a day for which Garmin returns no heart rate document."""
+        mock_get_days.return_value = [datetime.date(2024, 5, 1)]
+
+        mock_api = Mock()
+        mock_api.get_daily_heart_rate.return_value = response
+
+        results, _ = fetch_hr_data(mock_api, 2024, 5)
+
+        assert results == []
+
     @patch("garmindownloader.downloader.get_days_of_month")
     def test_fetch_hr_data_empty_values(self, mock_get_days):
         """Test fetching heart rate data with no values."""
         mock_get_days.return_value = [datetime.date(2024, 5, 1)]
 
         mock_api = Mock()
-        mock_api.get_heart_rates.return_value = {"heartRateValues": None}
+        mock_api.get_daily_heart_rate.return_value = {"heartRateValues": None}
 
         results, filename = fetch_hr_data(mock_api, 2024, 5)
 
@@ -289,7 +386,7 @@ class TestFetchHrData:
         mock_get_days.return_value = [datetime.date(2024, 5, 1)]
 
         mock_api = Mock()
-        mock_api.get_heart_rates.return_value = {"heartRateValues": []}
+        mock_api.get_daily_heart_rate.return_value = {"heartRateValues": []}
 
         results, filename = fetch_hr_data(mock_api, 2024, 5)
 
